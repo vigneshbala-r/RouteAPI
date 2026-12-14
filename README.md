@@ -1,73 +1,146 @@
-# AI Gateway
+# RouteAPI – AI Gateway
 
-Initial scaffold for a multi-provider AI API gateway.
+An AI-powered, multi-provider API gateway designed to provide unified access to multiple AI model providers, with secure API key management, request routing, and wallet-based billing.
 
-## Included in this milestone
+## Current Features
 
-- FastAPI application with OpenAPI docs
+- FastAPI backend with OpenAPI documentation
 - Async SQLAlchemy 2 database engine
 - Redis connection
 - Liveness and readiness health endpoints
-- Docker Compose for PostgreSQL, Redis, and the backend
+- PostgreSQL database integration
+- Docker Compose configuration
+- Database migrations using Alembic
+- API key authentication and security foundations
+- Multi-provider gateway architecture
+- Wallet-based billing foundations
 
 ## Prerequisites
 
-- Docker Desktop (or Docker Engine + Compose)
+- Python 3.11+
+- Docker Desktop
 - Git
 
-## Quick start
+## Quick Start
 
-1. Copy the environment template:
+### 1. Clone the repository
 
-   ```bash
-   cp .env.example .env
-   ```
+```bash
+git clone https://github.com/vigneshbala-r/RouteAPI.git
+cd RouteAPI
+```
 
-   On Windows PowerShell:
+### 2. Configure environment variables
 
-   ```powershell
-   Copy-Item .env.example .env
-   ```
+Copy the environment template.
 
-2. Start the services:
+Windows PowerShell:
 
-   ```bash
-   docker compose up --build
-   ```
+```powershell
+Copy-Item .env.example .env
+```
 
-3. Open:
+Linux/macOS:
 
-   - API: http://localhost:8000
-   - Swagger UI: http://localhost:8000/docs
-   - Liveness: http://localhost:8000/health/live
-   - Readiness: http://localhost:8000/health/ready
+```bash
+cp .env.example .env
+```
 
-The readiness endpoint checks PostgreSQL and Redis. It returns HTTP 503 if either dependency is unavailable.
+Update `.env` with your local configuration and credentials.
 
-## Run backend outside Docker
+### 3. Start the services
 
-Create a virtual environment, install `backend/requirements.txt`, and set `DATABASE_URL` and `REDIS_URL` to local service addresses (normally `localhost`, not the Compose service names).
+```bash
+docker compose up --build
+```
+
+### 4. Access the API
+
+- API: http://localhost:8000
+- Swagger UI: http://localhost:8000/docs
+- Liveness: http://localhost:8000/health/live
+- Readiness: http://localhost:8000/health/ready
+
+The readiness endpoint checks PostgreSQL and Redis availability.
+
+## Run Backend Without Docker
+
+Navigate to the backend directory:
 
 ```bash
 cd backend
+```
+
+Create a virtual environment:
+
+```bash
 python -m venv .venv
-# Activate the virtual environment, then:
+```
+
+Activate it on Windows:
+
+```powershell
+.venv\Scripts\Activate.ps1
+```
+
+Install dependencies:
+
+```bash
 pip install -r requirements.txt
+```
+
+Start the application:
+
+```bash
 uvicorn app.main:app --reload
 ```
 
-## Stop services
+## Stop Services
 
 ```bash
 docker compose down
 ```
 
-To also delete local database/cache volumes (destructive):
+To remove database and cache volumes as well:
 
 ```bash
 docker compose down -v
 ```
 
-## Next milestone
+Warning: Removing volumes deletes the persisted local database and cache data.
 
-Add the SQLAlchemy entity models and Alembic migrations based on the agreed ER diagram.
+## Project Structure
+
+```text
+RouteAPI/
+├── backend/
+│   ├── app/
+│   │   ├── api/
+│   │   ├── auth/
+│   │   ├── billing/
+│   │   ├── core/
+│   │   ├── models/
+│   │   ├── providers/
+│   │   ├── routing/
+│   │   ├── schemas/
+│   │   ├── services/
+│   │   └── workers/
+│   ├── migrations/
+│   ├── tests/
+│   ├── Dockerfile
+│   ├── alembic.ini
+│   └── requirements.txt
+├── frontend/
+├── .env.example
+├── .gitignore
+├── docker-compose.yml
+└── README.md
+```
+
+## Project Status
+
+RouteAPI is under active development. Features and architecture will evolve as development progresses.
+
+## Repository
+
+https://github.com/vigneshbala-r/RouteAPI
