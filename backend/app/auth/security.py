@@ -79,3 +79,14 @@ def get_current_user(
         )
 
     return user
+
+def get_platform_admin(
+    current_user: User = Depends(get_current_user),
+):
+    if not current_user.is_platform_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform admin access required",
+        )
+
+    return current_user

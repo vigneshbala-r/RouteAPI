@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     ForeignKey,
+    Index,
     Integer,
     JSON,
     Numeric,
@@ -46,6 +47,13 @@ class GatewayRequest(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         JSON,
         nullable=True,
     )
+
+    # Snapshots captured before the provider call for billing reconciliation.
+    estimated_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    estimated_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    input_price_snapshot: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    output_price_snapshot: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
 
     provider_attempts = relationship(
         "ProviderAttempt", back_populates="request"
@@ -91,6 +99,10 @@ class ProviderAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
     )
     status: Mapped[str] = mapped_column(String(30), nullable=False)
+    provider_request_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
     latency_ms: Mapped[int | None] = mapped_column(Integer)
     error_message: Mapped[str | None] = mapped_column(String(1000))
 
@@ -101,22 +113,51 @@ class ProviderAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class UsageRecord(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "usage_records"
+    __table_args__ = (
+        Index("ix_usage_records_tenant_created", "tenant_id", "created_at"),
+        Index("ix_usage_records_model_created", "model_id", "created_at"),
+    )
 
     request_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("gateway_requests.id"),
         nullable=False,
     )
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id")
+    )
+    api_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("api_keys.id")
+    )
+    model_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("models.id")
+    )
+    provider_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("providers.id")
+    )
+    provider_model_name: Mapped[str | None] = mapped_column(String(200))
     input_tokens: Mapped[int] = mapped_column(
         Integer, default=0, nullable=False
     )
     output_tokens: Mapped[int] = mapped_column(
         Integer, default=0, nullable=False
     )
+    input_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    output_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
     total_cost: Mapped[Decimal] = mapped_column(
         Numeric(20, 8), nullable=False
+    )
+    currency: Mapped[str] = mapped_column(
+        String(3), default="INR", nullable=False
+    )
+    settlement_status: Mapped[str] = mapped_column(
+        String(30), default="settled", nullable=False
     )
 
     request = relationship(
         "GatewayRequest", back_populates="usage_records"
     )
+    tenant = relationship("Tenant")
+    api_key = relationship("ApiKey")
+    model = relationship("Model")
+    provider = relationship("Provider")

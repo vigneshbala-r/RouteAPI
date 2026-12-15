@@ -1,9 +1,10 @@
 
 import hashlib
 import json
+import time
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -11,14 +12,31 @@ from app.auth.api_keys import get_current_tenant
 from app.core.database import get_db
 from app.models.billing import Wallet, WalletTransaction
 from app.models.catalog import Model
-from app.models.gateway import GatewayRequest, UsageRecord
+from app.models.gateway import GatewayRequest, ProviderAttempt, UsageRecord
 from app.models.identity import ApiKey
-from app.providers.openai_provider import OpenAIProvider
+from app.providers.factory import create_provider
+from app.providers.exceptions import (
+    ProviderAvailabilityError,
+    ProviderOutcomeUnknown,
+    ProviderRetryableError,
+)
 from app.providers.schemas import ChatCompletionRequest
 from app.services.billing import (
     reserve_wallet,
     settle_wallet,
     release_wallet,
+)
+from app.services.circuit_breaker import (
+    claim_provider,
+    record_provider_failure,
+    record_provider_success,
+)
+from app.services.routing import select_providers
+from app.services.rate_limit import (
+    RateLimitError,
+    check_and_consume_request,
+    reconcile_token_usage,
+    release_request_concurrency,
 )
 
 router = APIRouter(prefix="/gateway", tags=["Gateway"])
@@ -30,7 +48,6 @@ RESERVATION_BUFFER = Decimal("1.25")
 
 
 def create_request_hash(payload: ChatCompletionRequest) -> str:
-    """Create a stable SHA-256 fingerprint of the request body."""
     serialized = json.dumps(
         payload.model_dump(mode="json"),
         sort_keys=True,
@@ -41,9 +58,7 @@ def create_request_hash(payload: ChatCompletionRequest) -> str:
 
 
 @router.get("/test")
-def test_gateway(
-    api_key: ApiKey = Depends(get_current_tenant),
-):
+def test_gateway(api_key: ApiKey = Depends(get_current_tenant)):
     return {
         "message": "API key authentication successful",
         "tenant_id": str(api_key.tenant_id),
@@ -54,6 +69,7 @@ def test_gateway(
 @router.post("/chat")
 async def chat_completion(
     payload: ChatCompletionRequest,
+    response: Response,
     idempotency_key: str | None = Header(
         default=None,
         alias="Idempotency-Key",
@@ -61,9 +77,10 @@ async def chat_completion(
     api_key: ApiKey = Depends(get_current_tenant),
     db: Session = Depends(get_db),
 ):
-    # Validate idempotency key.
     if idempotency_key is not None:
-        if not idempotency_key.strip() or len(idempotency_key) > 255:
+        idempotency_key = idempotency_key.strip()
+
+        if not idempotency_key or len(idempotency_key) > 255:
             raise HTTPException(
                 status_code=422,
                 detail="Idempotency-Key must contain 1-255 characters.",
@@ -71,9 +88,6 @@ async def chat_completion(
 
     request_hash = create_request_hash(payload)
 
-    # Check idempotency before model lookup.
-    # A successful request must remain replayable even if the model
-    # is subsequently deactivated.
     if idempotency_key:
         existing_request = (
             db.query(GatewayRequest)
@@ -123,13 +137,30 @@ async def chat_completion(
             detail="Model not found or inactive in RouteAPI",
         )
 
+    try:
+        provider_candidates = select_providers(
+            db,
+            model_record,
+            api_key.tenant_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+        ) from exc
+
+    if not provider_candidates:
+        raise HTTPException(
+            status_code=503,
+            detail="No active provider is configured for this model.",
+        )
+
     if payload.max_tokens > MAX_OUTPUT_TOKENS:
         raise HTTPException(
             status_code=422,
             detail="Maximum output token limit exceeded",
         )
 
-    # Estimate input tokens.
     estimated_input_tokens = sum(
         max(
             1,
@@ -148,16 +179,44 @@ async def chat_completion(
             detail="Estimated input token limit exceeded",
         )
 
+    rate_limit_lease = None
+    estimated_total_tokens = estimated_input_tokens + int(payload.max_tokens)
+    try:
+        rate_limit_lease = check_and_consume_request(
+            db,
+            tenant_id=api_key.tenant_id,
+            api_key_id=api_key.id,
+            estimated_tokens=estimated_total_tokens,
+        )
+    except RateLimitError as exc:
+        headers = {
+            "Retry-After": str(exc.decision.retry_after_seconds or 1),
+            "X-RateLimit-Limit": str(exc.decision.limit),
+            "X-RateLimit-Remaining": str(exc.decision.remaining),
+            "X-RateLimit-Reset": str(exc.decision.reset_at),
+            "X-RateLimit-Scope": exc.decision.scope,
+            "X-RateLimit-Window": exc.decision.window,
+        }
+        raise HTTPException(
+            status_code=429,
+            detail=exc.decision.detail or "Rate limit exceeded",
+            headers=headers,
+        ) from exc
+
+    for k, v in (rate_limit_lease.get("headers") or {}).items():
+        response.headers[k] = v
+
     input_price = Decimal(str(model_record.input_price))
     output_price = Decimal(str(model_record.output_price))
 
-    # Estimate maximum request cost.
     estimated_cost = (
-        Decimal(MAX_INPUT_TOKENS) * input_price
-        + Decimal(MAX_OUTPUT_TOKENS) * output_price
+        Decimal(estimated_input_tokens) * input_price
+        + Decimal(payload.max_tokens) * output_price
     ) / Decimal("1000000")
 
-    reserve_amount = estimated_cost * RESERVATION_BUFFER
+    reserve_amount = (
+        estimated_cost * RESERVATION_BUFFER
+    ).quantize(Decimal("0.00000001"))
 
     wallet = (
         db.query(Wallet)
@@ -178,8 +237,8 @@ async def chat_completion(
         raise HTTPException(
             status_code=402,
             detail=(
-                "Insufficient available wallet balance for "
-                "the maximum request reservation."
+                "Insufficient available wallet balance "
+                "for this request reservation."
             ),
         )
 
@@ -196,6 +255,15 @@ async def chat_completion(
     provider_succeeded = False
     reserved_amount = None
 
+    provider = None
+    provider_attempt_id = None
+    attempt_started_at = None
+    circuit_generation = None
+    current_provider_id = None
+
+    availability_failures = 0
+    circuit_open_skips = 0
+
     try:
         db.add(gateway_request)
         db.flush()
@@ -209,26 +277,190 @@ async def chat_completion(
             reserve_amount,
         )
 
-        # Persist request and reservation before calling provider.
         db.commit()
-
-        provider = OpenAIProvider()
 
         messages = [
             message.model_dump()
             for message in payload.messages
         ]
 
-        result = await provider.generate(
-            model=payload.model,
-            messages=messages,
-            temperature=payload.temperature,
-            max_tokens=payload.max_tokens,
-        )
+        result = None
 
-        provider_succeeded = True
+        for provider_mapping, provider_record in provider_candidates:
 
-        # Provider must return valid usage information.
+            provider = None
+            provider_attempt_id = None
+            attempt_started_at = None
+            circuit_generation = None
+            current_provider_id = provider_record.id
+
+            provider = create_provider(provider_record)
+
+            # Claim the provider and capture its health generation.
+            circuit_generation = claim_provider(current_provider_id)
+
+            if circuit_generation is None:
+                circuit_open_skips += 1
+
+                print(
+                    "PROVIDER CIRCUIT OPEN: "
+                    f"request_id={request_id}, "
+                    f"provider_id={provider_record.id}"
+                )
+
+                continue
+
+            provider_attempt = ProviderAttempt(
+                request_id=request_id,
+                provider_id=provider_mapping.provider_id,
+                status="pending",
+            )
+
+            db.add(provider_attempt)
+            db.flush()
+
+            provider_attempt_id = provider_attempt.id
+
+            db.commit()
+
+            attempt_started_at = time.perf_counter()
+
+            try:
+                result = await provider.generate(
+                    model=provider_mapping.provider_model_name,
+                    messages=messages,
+                    idempotency_key=f"routeapi-{request_id}",
+                    temperature=payload.temperature,
+                    max_tokens=payload.max_tokens,
+                )
+
+            except ProviderAvailabilityError as exc:
+                availability_failures += 1
+
+                attempt_latency_ms = int(
+                    (time.perf_counter() - attempt_started_at) * 1000
+                )
+
+                failed_attempt = (
+                    db.query(ProviderAttempt)
+                    .filter(
+                        ProviderAttempt.id == provider_attempt_id
+                    )
+                    .with_for_update()
+                    .one()
+                )
+
+                failed_attempt.status = "failed"
+                failed_attempt.provider_request_id = (
+                    getattr(provider, "last_request_id", None)
+                )
+                failed_attempt.latency_ms = attempt_latency_ms
+                failed_attempt.error_message = str(exc)[:1000]
+
+                db.commit()
+
+                try:
+                    record_provider_failure(
+                        provider_record.id,
+                        circuit_generation,
+                    )
+                except Exception as health_exc:
+                    print(
+                        "PROVIDER HEALTH UPDATE FAILED: "
+                        f"provider_id={provider_record.id}, "
+                        f"error={health_exc}"
+                    )
+
+                print(
+                    "PROVIDER AVAILABILITY FAILURE: "
+                    f"request_id={request_id}, "
+                    f"provider_id={provider_record.id}, "
+                    f"error={exc}"
+                )
+
+                continue
+
+            except ProviderRetryableError as exc:
+                attempt_latency_ms = int(
+                    (time.perf_counter() - attempt_started_at) * 1000
+                )
+
+                failed_attempt = (
+                    db.query(ProviderAttempt)
+                    .filter(
+                        ProviderAttempt.id == provider_attempt_id
+                    )
+                    .with_for_update()
+                    .one()
+                )
+
+                failed_attempt.status = "failed"
+                failed_attempt.provider_request_id = (
+                    getattr(provider, "last_request_id", None)
+                )
+                failed_attempt.latency_ms = attempt_latency_ms
+                failed_attempt.error_message = str(exc)[:1000]
+
+                db.commit()
+
+                print(
+                    "PROVIDER RATE LIMIT: "
+                    f"request_id={request_id}, "
+                    f"provider_id={provider_record.id}, "
+                    f"error={exc}"
+                )
+
+                continue
+
+            provider_succeeded = True
+
+            attempt_latency_ms = int(
+                (time.perf_counter() - attempt_started_at) * 1000
+            )
+
+            try:
+                record_provider_success(
+                    provider_record.id,
+                    circuit_generation,
+                )
+            except Exception as health_exc:
+                print(
+                    "PROVIDER HEALTH SUCCESS UPDATE FAILED: "
+                    f"provider_id={provider_record.id}, "
+                    f"error={health_exc}"
+                )
+
+            successful_attempt = (
+                db.query(ProviderAttempt)
+                .filter(
+                    ProviderAttempt.id == provider_attempt_id
+                )
+                .with_for_update()
+                .one()
+            )
+
+            successful_attempt.status = "success"
+            successful_attempt.provider_request_id = (
+                provider.last_request_id
+            )
+            successful_attempt.latency_ms = attempt_latency_ms
+
+            db.commit()
+
+            break
+
+        if not provider_succeeded:
+
+            if availability_failures or circuit_open_skips:
+                raise ProviderAvailabilityError(
+                    "All available providers are unhealthy "
+                    "or their circuits are open."
+                )
+
+            raise ProviderRetryableError(
+                "All eligible providers exhausted their rate-limit retries."
+            )
+
         usage = result.get("usage")
 
         if not isinstance(usage, dict):
@@ -263,7 +495,6 @@ async def chat_completion(
             + Decimal(output_tokens) * output_price
         ) / Decimal("1000000")
 
-        # Lock wallet and reservation before settlement.
         wallet = (
             db.query(Wallet)
             .filter(Wallet.id == wallet.id)
@@ -313,8 +544,6 @@ async def chat_completion(
             )
         )
 
-        # Save the complete response in the same transaction
-        # as wallet settlement and usage recording.
         response_body = {
             "tenant_id": str(api_key.tenant_id),
             "result": result,
@@ -328,12 +557,21 @@ async def chat_completion(
 
         db.commit()
 
+        try:
+            reconcile_token_usage(
+                tenant_id=api_key.tenant_id,
+                api_key_id=api_key.id,
+                estimated_tokens=estimated_total_tokens,
+                actual_tokens=input_tokens + output_tokens,
+            )
+        except Exception:
+            pass
+
         return response_body
 
     except IntegrityError as exc:
         db.rollback()
 
-        # Handle simultaneous requests using the same idempotency key.
         constraint_name = getattr(
             getattr(exc.orig, "diag", None),
             "constraint_name",
@@ -369,6 +607,216 @@ async def chat_completion(
         raise HTTPException(
             status_code=500,
             detail="Database integrity error during gateway request.",
+        ) from exc
+
+    except ProviderOutcomeUnknown as exc:
+        db.rollback()
+
+        # Timeout/network unknowns are availability signals for the circuit breaker.
+        if circuit_generation is not None and current_provider_id is not None:
+            try:
+                record_provider_failure(
+                    current_provider_id,
+                    circuit_generation,
+                )
+            except Exception as health_exc:
+                print(
+                    "PROVIDER HEALTH UNKNOWN-OUTCOME UPDATE FAILED: "
+                    f"request_id={request_id}, error={health_exc}"
+                )
+
+        if request_id is not None:
+            try:
+                unknown_request = (
+                    db.query(GatewayRequest)
+                    .filter(GatewayRequest.id == request_id)
+                    .with_for_update()
+                    .one_or_none()
+                )
+
+                unknown_attempt = None
+
+                if provider_attempt_id is not None:
+                    unknown_attempt = (
+                        db.query(ProviderAttempt)
+                        .filter(
+                            ProviderAttempt.id == provider_attempt_id
+                        )
+                        .with_for_update()
+                        .one_or_none()
+                    )
+
+                if unknown_request:
+                    unknown_request.status = "unknown"
+
+                if unknown_attempt:
+                    unknown_attempt.status = "unknown"
+                    unknown_attempt.provider_request_id = (
+                        getattr(provider, "last_request_id", None)
+                    )
+
+                    if attempt_started_at is not None:
+                        unknown_attempt.latency_ms = int(
+                            (time.perf_counter() - attempt_started_at)
+                            * 1000
+                        )
+
+                    unknown_attempt.error_message = str(exc)[:1000]
+
+                db.commit()
+
+            except Exception:
+                db.rollback()
+                print(
+                    "UNKNOWN PROVIDER OUTCOME REQUIRES RECONCILIATION: "
+                    f"request_id={request_id}"
+                )
+
+        print(
+            "PROVIDER OUTCOME UNKNOWN: "
+            f"request_id={request_id}, error={exc}"
+        )
+
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                "Provider outcome is unknown. The wallet reservation "
+                "has been retained pending reconciliation. Do not "
+                "submit this request with a new idempotency key. "
+                f"Request ID: {request_id}"
+            ),
+        ) from exc
+
+    except ProviderAvailabilityError as exc:
+        db.rollback()
+
+        if request_id is not None:
+            try:
+                wallet = (
+                    db.query(Wallet)
+                    .filter(Wallet.tenant_id == api_key.tenant_id)
+                    .with_for_update()
+                    .first()
+                )
+
+                reservation = (
+                    db.query(WalletTransaction)
+                    .filter(
+                        WalletTransaction.reference_id
+                        == f"{request_id}:reservation"
+                    )
+                    .with_for_update()
+                    .first()
+                )
+
+                if (
+                    wallet
+                    and reservation
+                    and reservation.status == "pending"
+                ):
+                    release_wallet(
+                        wallet,
+                        reservation,
+                        reservation.amount,
+                    )
+
+                failed_request = (
+                    db.query(GatewayRequest)
+                    .filter(GatewayRequest.id == request_id)
+                    .with_for_update()
+                    .one_or_none()
+                )
+
+                if failed_request:
+                    failed_request.status = "failed"
+
+                db.commit()
+
+            except Exception:
+                db.rollback()
+                print(
+                    "PROVIDER AVAILABILITY BILLING RELEASE "
+                    "REQUIRES RECONCILIATION: "
+                    f"request_id={request_id}"
+                )
+
+        print(
+            "NO HEALTHY PROVIDER AVAILABLE: "
+            f"request_id={request_id}, error={exc}"
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No healthy provider is currently available. "
+                f"Request ID: {request_id}"
+            ),
+        ) from exc
+
+    except ProviderRetryableError as exc:
+        db.rollback()
+
+        if request_id is not None:
+            try:
+                wallet = (
+                    db.query(Wallet)
+                    .filter(Wallet.tenant_id == api_key.tenant_id)
+                    .with_for_update()
+                    .first()
+                )
+
+                reservation = (
+                    db.query(WalletTransaction)
+                    .filter(
+                        WalletTransaction.reference_id
+                        == f"{request_id}:reservation"
+                    )
+                    .with_for_update()
+                    .first()
+                )
+
+                if (
+                    wallet
+                    and reservation
+                    and reservation.status == "pending"
+                ):
+                    release_wallet(
+                        wallet,
+                        reservation,
+                        reservation.amount,
+                    )
+
+                failed_request = (
+                    db.query(GatewayRequest)
+                    .filter(GatewayRequest.id == request_id)
+                    .with_for_update()
+                    .one_or_none()
+                )
+
+                if failed_request:
+                    failed_request.status = "failed"
+
+                db.commit()
+
+            except Exception:
+                db.rollback()
+                print(
+                    "RATE LIMIT FAILURE BILLING RELEASE "
+                    "REQUIRES RECONCILIATION: "
+                    f"request_id={request_id}"
+                )
+
+        print(
+            "ALL PROVIDERS RATE LIMITED: "
+            f"request_id={request_id}, error={exc}"
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "All eligible providers are currently rate limited. "
+                f"Request ID: {request_id}"
+            ),
         ) from exc
 
     except Exception as exc:
@@ -407,18 +855,45 @@ async def chat_completion(
                 failed_request = (
                     db.query(GatewayRequest)
                     .filter(GatewayRequest.id == request_id)
+                    .with_for_update()
                     .first()
                 )
 
+                failed_attempt = None
+
+                if provider_attempt_id is not None:
+                    failed_attempt = (
+                        db.query(ProviderAttempt)
+                        .filter(
+                            ProviderAttempt.id == provider_attempt_id
+                        )
+                        .with_for_update()
+                        .first()
+                    )
+
                 if failed_request:
                     failed_request.status = "failed"
+
+                if failed_attempt:
+                    failed_attempt.status = "failed"
+                    failed_attempt.provider_request_id = (
+                        getattr(provider, "last_request_id", None)
+                    )
+
+                    if attempt_started_at is not None:
+                        failed_attempt.latency_ms = int(
+                            (time.perf_counter() - attempt_started_at)
+                            * 1000
+                        )
+
+                    failed_attempt.error_message = str(exc)[:1000]
 
                 db.commit()
 
             except Exception:
                 db.rollback()
                 print(
-                    "BILLING RELEASE REQUIRED: "
+                    "BILLING RELEASE OR ATTEMPT UPDATE REQUIRED: "
                     f"request_id={request_id}"
                 )
 
@@ -428,9 +903,7 @@ async def chat_completion(
                 f"request_id={request_id}, error={exc}"
             )
 
-        print(
-            f"Gateway Error: {type(exc).__name__}: {exc}"
-        )
+        print(f"Gateway Error: {type(exc).__name__}: {exc}")
 
         if isinstance(exc, HTTPException):
             raise exc
@@ -450,6 +923,8 @@ async def chat_completion(
             detail="AI provider request or billing failed",
         ) from exc
 
+    finally:
+        release_request_concurrency(rate_limit_lease)
 
 @router.get("/usage")
 def get_usage(
@@ -459,9 +934,7 @@ def get_usage(
     records = (
         db.query(UsageRecord)
         .join(GatewayRequest)
-        .filter(
-            GatewayRequest.tenant_id == api_key.tenant_id
-        )
+        .filter(GatewayRequest.tenant_id == api_key.tenant_id)
         .order_by(UsageRecord.created_at.desc())
         .all()
     )
@@ -469,11 +942,9 @@ def get_usage(
     total_input_tokens = sum(
         record.input_tokens for record in records
     )
-
     total_output_tokens = sum(
         record.output_tokens for record in records
     )
-
     total_cost = sum(
         (record.total_cost for record in records),
         Decimal("0"),
