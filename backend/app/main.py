@@ -1,7 +1,12 @@
 
 import uuid
+from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
 from app.core.config import settings
 from app.core.redis import check_redis
 
@@ -13,6 +18,7 @@ from app.api.admin_billing import router as admin_billing_router
 from app.api.catalog import router as catalog_router
 from app.api.auth import router as auth_router
 from app.api.gateway import router as gateway_router
+from app.api.openai_compat import router as openai_compat_router
 from app.api.analytics import router as analytics_router
 
 app = FastAPI(
@@ -21,8 +27,32 @@ app = FastAPI(
     description="Unified AI Gateway API",
 )
 
+if settings.ALLOWED_HOSTS.strip():
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=[
+            host.strip()
+            for host in settings.ALLOWED_HOSTS.split(",")
+            if host.strip()
+        ],
+    )
+
+if settings.CORS_ORIGINS.strip():
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            origin.strip()
+            for origin in settings.CORS_ORIGINS.split(",")
+            if origin.strip()
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
 app.include_router(auth_router)
 app.include_router(gateway_router)
+app.include_router(openai_compat_router)
 app.include_router(analytics_router)
 app.include_router(catalog_router)
 app.include_router(admin_catalog_router)
@@ -96,3 +126,13 @@ def redis_health():
         return {"status": "healthy", "redis": "connected"}
     except Exception:
         return {"status": "unavailable", "redis": "disconnected"}
+
+
+# Static dashboard (no build step). Available when the frontend directory exists.
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+if FRONTEND_DIR.is_dir():
+    app.mount(
+        "/ui",
+        StaticFiles(directory=str(FRONTEND_DIR), html=True),
+        name="ui",
+    )

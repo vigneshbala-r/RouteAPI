@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RouteAPI Dashboard</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <h1>RouteAPI</h1>
+    <span id="health-badge" class="badge badge-muted">checking...</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Connection</h2>
+      <div class="row">
+        <input id="api-key" type="password" placeholder="rt_live_..." autocomplete="off" />
+        <button id="save-key">Save key</button>
+        <button id="clear-key" class="secondary">Clear</button>
+      </div>
+      <p class="hint">The key is stored in this browser only (localStorage).</p>
+    </section>
+
+    <section class="card">
+      <h2>Wallet</h2>
+      <div id="wallet" class="kv">No key saved yet.</div>
+    </section>
+
+    <section class="card">
+      <h2>Models</h2>
+      <button id="load-models">Load models</button>
+      <ul id="models" class="list"></ul>
+    </section>
+
+    <section class="card">
+      <h2>Chat</h2>
+      <select id="model-select"></select>
+      <textarea id="prompt" rows="3" placeholder="Ask something..."></textarea>
+      <div class="row">
+        <button id="send">Send</button>
+        <button id="load-usage" class="secondary">Refresh usage</button>
+      </div>
+      <pre id="response" class="output">No response yet.</pre>
+      <div id="usage" class="kv"></div>
+    </section>
+
+    <section class="card">
+      <h2>Admin</h2>
+      <div class="row">
+        <input id="admin-email" type="email" placeholder="admin email" />
+        <input id="admin-password" type="password" placeholder="password" />
+        <button id="admin-login">Log in</button>
+      </div>
+      <div id="admin-status" class="kv">Not logged in.</div>
+      <div class="row">
+        <button id="load-providers" class="secondary">Providers</button>
+        <button id="load-billing" class="secondary">Billing summary</button>
+      </div>
+      <ul id="admin-list" class="list"></ul>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

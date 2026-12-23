@@ -1,6 +1,11 @@
 .env
 .venv/
 venv/
+pytest_output*.txt
+final_test_output.txt
+results_phase*.txt
+tmp_patch.txt
+*.out
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -37,6 +37,9 @@ All roadmap phases 2-8 are complete. 71 tests pass with clean migration at head.
 - **Compatibility & streaming** — `stream_generate` on `BaseProvider`; OpenAI provider yields choice deltas + final usage payload
 - **Observability** — `X-Request-Time-Ms`, `X-Correlation-Id` headers; `/metrics` and `/health/detailed` endpoints
 - **Production security hardening** — `DEBUG`, `ALLOWED_HOSTS`, `CORS_ORIGINS` via environment variables
+- **OpenAI-compatible `/v1` aliases** — `/v1/models`, `/v1/models/{id}`, `/v1/chat/completions` (Bearer `rt_live_` or `X-API-Key`)
+- **Static dashboard** at `/ui` (no build step) with chat, wallet, models, usage, and admin panels
+- **Load-test script** (`backend/scripts/load_test.py`) for concurrent gateway benchmarking
 
 ## Quick Start
 
@@ -74,6 +77,7 @@ docker compose up --build
 ### 4. Access the API
 
 - API: http://localhost:8000
+- Dashboard: http://localhost:8000/ui
 - Swagger UI: http://localhost:8000/docs
 - Liveness: http://localhost:8000/health/live
 - Readiness: http://localhost:8000/health/ready (checks PostgreSQL and Redis)
@@ -112,6 +116,39 @@ Audit entries record non-sensitive configuration changes only.
 
 Admin responses and error logs **never** contain raw API keys. The `api_key_hint` field exposes only the last 4 characters (e.g., `••••3456`). The `api_key_env_var` field contains only the environment variable name. Encrypted keys are stored in `api_key_encrypted` and are never exposed outside the service layer.
 
+## OpenAI-compatible API
+
+Existing OpenAI SDK clients can use RouteAPI by changing only the base URL:
+
+| Endpoint | Description |
+|---|---|
+| `GET /v1/models` | List active models (OpenAI list format) |
+| `GET /v1/models/{model_id}` | Get one model |
+| `POST /v1/chat/completions` | Chat completion (delegates to the gateway) |
+
+Authentication accepts either `Authorization: Bearer rt_live_...` or
+`X-API-Key: rt_live_...`. Routing, rate limits, circuit breakers, idempotency,
+and wallet billing behave exactly as on `/gateway/chat`.
+
+## Frontend dashboard
+
+A dependency-free static dashboard lives in `frontend/` and is served by the
+backend at `/ui` when the directory is present. It provides API-key setup,
+health/wallet status, model listing, a chat playground, usage totals, and an
+admin panel for providers and billing summaries.
+
+## Load testing
+
+With the backend virtualenv active:
+
+```bash
+python scripts/load_test.py --requests 100 --concurrency 10
+```
+
+It runs the real ASGI app in-process with a stubbed provider, exercises the
+routing/rate-limit/wallet/usage paths, prints throughput and latency
+percentiles, and cleans up its own data.
+
 ## Stop Services
 
 ```bash
@@ -137,8 +174,9 @@ Copy `.env.example` to `.env` and set the following variables for production:
 | `ALLOWED_HOSTS` | (set via env) | Comma-separated list of allowed hosts |
 | `CORS_ORIGINS` | (set via env) | Comma-separated list of allowed origins |
 | `PROVIDER_SECRET_ENCRYPTION_KEY` | (required) | Fernet key generated via `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
-| `SECRET_KEY` | (required) | JWT secret |
-| `DATABASE_URL` | (required) | PostgreSQL connection string |
+| `JWT_SECRET` | (required) | JWT signing secret |
+| `API_KEY_SECRET` | (required) | API key secret |
+| `DATABASE_URL` | (required) | PostgreSQL URL using the sync `psycopg` driver, e.g. `postgresql+psycopg://user:pass@postgres:5432/ai_gateway` |
 | `REDIS_URL` | (required) | Redis connection string |
 | `RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |
 | `DEFAULT_RPM_LIMIT` | `60` | Default requests/minute |
@@ -176,10 +214,12 @@ Activate it on Windows:
 .venv\Scripts\Activate.ps1
 ```
 
-Install dependencies:
+Install dependencies (use `requirements-dev.txt` for the test suite):
 
 ```bash
 pip install -r requirements.txt
+# or, to include pytest and fakeredis:
+pip install -r requirements-dev.txt
 ```
 
 Start the application:

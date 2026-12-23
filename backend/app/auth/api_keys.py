@@ -22,10 +22,8 @@ from app.core.database import get_db
 from app.models.identity import ApiKey, Tenant
 
 
-def get_current_tenant(
-    x_api_key: str = Header(..., alias="X-API-Key"),
-    db: Session = Depends(get_db),
-):
+def resolve_api_key(x_api_key: str, db: Session) -> ApiKey:
+    """Resolve and validate a raw RouteAPI key against the database."""
     if not x_api_key.startswith("rt_live_"):
         raise HTTPException(
             status_code=401,
@@ -65,3 +63,10 @@ def get_current_tenant(
         )
 
     return api_key
+
+
+def get_current_tenant(
+    x_api_key: str = Header(..., alias="X-API-Key"),
+    db: Session = Depends(get_db),
+):
+    return resolve_api_key(x_api_key, db)

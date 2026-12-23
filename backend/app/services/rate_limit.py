@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -50,9 +51,12 @@ _mem_inflight: dict[str, int] = {}
 _redis_ok_until: float = 0.0
 _redis_down_until: float = 0.0
 
+logger = logging.getLogger("routeapi.rate_limit")
+_redis_fallback_warned = False
+
 
 def _redis_available() -> bool:
-    global _redis_ok_until, _redis_down_until
+    global _redis_ok_until, _redis_down_until, _redis_fallback_warned
     now = time.time()
     if now < _redis_ok_until:
         return True
@@ -65,9 +69,17 @@ def _redis_available() -> bool:
     if ok:
         _redis_ok_until = now + 30.0
         _redis_down_until = 0.0
+        _redis_fallback_warned = False
     else:
         _redis_down_until = now + 5.0
         _redis_ok_until = 0.0
+        if not _redis_fallback_warned:
+            _redis_fallback_warned = True
+            logger.warning(
+                "Redis unavailable; rate limiting is using the "
+                "single-process in-memory fallback. Counters are not "
+                "shared across workers or instances."
+            )
     return ok
 
 

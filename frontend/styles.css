@@ -1,0 +1,96 @@
+:root {
+  --bg: #0f172a;
+  --card: #1e293b;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --ok: #22c55e;
+  --bad: #ef4444;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem 2rem;
+  border-bottom: 1px solid #334155;
+}
+
+h1 { font-size: 1.4rem; margin: 0; color: var(--accent); }
+h2 { font-size: 1rem; margin: 0 0 0.75rem; }
+
+main {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 1.5rem;
+  display: grid;
+  gap: 1rem;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid #334155;
+  border-radius: 10px;
+  padding: 1rem 1.25rem;
+}
+
+.row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+
+input, textarea, select {
+  background: #0f172a;
+  color: var(--text);
+  border: 1px solid #475569;
+  border-radius: 6px;
+  padding: 0.5rem 0.65rem;
+  font: inherit;
+  min-width: 200px;
+}
+
+textarea { width: 100%; margin: 0.5rem 0; resize: vertical; }
+
+button {
+  background: var(--accent);
+  color: #06202e;
+  border: none;
+  border-radius: 6px;
+  padding: 0.5rem 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button.secondary { background: #475569; color: var(--text); }
+button:hover { filter: brightness(1.1); }
+
+.badge {
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.badge-muted { background: #334155; color: var(--muted); }
+.badge-ok { background: var(--ok); color: #052e16; }
+.badge-bad { background: var(--bad); color: #450a0a; }
+
+.kv { color: var(--muted); font-size: 0.9rem; line-height: 1.6; white-space: pre-wrap; }
+.hint { color: var(--muted); font-size: 0.8rem; }
+.list { margin: 0.5rem 0 0; padding-left: 1.1rem; color: var(--muted); }
+.list li { margin: 0.2rem 0; }
+.output {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+}
